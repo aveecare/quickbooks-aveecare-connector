@@ -408,6 +408,8 @@ function onSyncEvent(e) {
       setProgress('Checking AveeCare for anything waiting…', null);
       break;
     case 'started': {
+      state.landed = 0;
+      state.sendLabel = '';
       const p = e.plan || {};
       const parts = [];
       if (p.timesheetLines) parts.push(plural(p.timesheetLines, 'timesheet line', 'timesheet lines'));
@@ -415,12 +417,18 @@ function onSyncEvent(e) {
       if (p.payments) parts.push(plural(p.payments, 'payment', 'payments'));
       if (p.mileageChecks) parts.push(plural(p.mileageChecks, 'mileage check', 'mileage checks'));
       if (p.changes) parts.push(plural(p.changes, 'change', 'changes'));
-      setProgress(parts.length ? `Sending ${parts.join(', ')}…` : 'Nothing waiting. Refreshing your QuickBooks lists for AveeCare…', 2);
+      state.sendLabel = parts.length ? `Sending ${parts.join(', ')}…` : 'Nothing waiting. Refreshing your QuickBooks lists for AveeCare…';
+      setProgress(state.sendLabel, 2);
       break;
     }
+    case 'preparing':
+      // Direct mode: AveeCare builds the next big batch on its server.
+      setProgress(`AveeCare is preparing the next batch…${e.waitedMs >= 3000 ? ` ${Math.round(e.waitedMs / 1000)} s` : ''}`, state.lastPercent);
+      break;
     case 'step':
       if (e.percent >= 0) state.lastPercent = e.percent;
-      setProgress($('progress-label').textContent, state.lastPercent);
+      if (e.result && (e.result.outcome === 'landed' || e.result.outcome === 'already')) state.landed = (state.landed || 0) + 1;
+      setProgress(state.landed ? `${state.sendLabel || 'Sending…'} ${state.landed.toLocaleString('en-US')} in QuickBooks so far` : (state.sendLabel || $('progress-label').textContent), state.lastPercent);
       if (e.result && e.result.outcome !== 'read') {
         const ul = liveCard();
         ul.prepend(itemNode(e.result));
@@ -612,6 +620,7 @@ async function enterApp() {
   renderHistory();
   renderQuickBooks();
   if (state.history[0] && !state.running) $('result-area').replaceChildren(resultCard(state.history[0]));
+  if (typeof setLiveSignedIn === 'function') setLiveSignedIn(true);
 }
 
 /**
@@ -745,6 +754,7 @@ async function boot() {
   $('signout-btn').addEventListener('click', async () => {
     try {
       await invoke('sign_out');
+      if (typeof setLiveSignedIn === 'function') setLiveSignedIn(false);
       enterSignIn();
     } catch (e) {
       showToastError(e);

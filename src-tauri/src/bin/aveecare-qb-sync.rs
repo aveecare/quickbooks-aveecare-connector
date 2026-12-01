@@ -11,7 +11,7 @@
 
 use aveecare_qb_connector_lib::auth::SignInStep;
 use aveecare_qb_connector_lib::session::{MemorySecrets, Session};
-use aveecare_qb_connector_lib::sync::{run_sync, RunStatus, SyncContext, SyncEvent};
+use aveecare_qb_connector_lib::sync::{run_sync, thread_sleep, RunStatus, SyncContext, SyncEvent};
 use std::sync::atomic::AtomicBool;
 
 fn arg(name: &str) -> Option<String> {
@@ -48,7 +48,7 @@ fn main() {
     let api = session.api();
     let token = || session.id_token();
     let cancel = AtomicBool::new(false);
-    let ctx = SyncContext { api: &api, token: &token, cancel: &cancel, trigger: "headless", expected_file: None, allow_file: None };
+    let ctx = SyncContext { api: &api, token: &token, cancel: &cancel, trigger: "headless", expected_file: None, allow_file: None, sleep: &thread_sleep };
     let mut print = |e: SyncEvent| match &e {
         SyncEvent::Step { index, percent, result } => match result {
             Some(r) => println!("{:>4}. [{}] {} ({percent}%)", index + 1, r.outcome, r.title),

@@ -188,13 +188,67 @@ function renderPayroll() {
 
   if (lines > 0) {
     const row = el('div', 'send-actions');
-    const send = el('button', 'btn primary', 'Send to QuickBooks');
+    const run = el('button', 'btn primary', 'Run payroll and send');
+    run.dataset.analyticsId = 'qbc-pay-run-send';
+    run.title = 'Runs payroll for this period in AveeCare, then sends its hours to QuickBooks. It keeps going in AveeCare even if you close this window.';
+    run.addEventListener('click', () => runPayrollAndSend(warnings, run));
+    const send = el('button', 'btn', 'Send hours only');
     send.dataset.analyticsId = 'qbc-pay-send';
+    send.title = 'Sends the hours without running payroll in AveeCare (use this when payroll already ran).';
     send.addEventListener('click', () => sendPayroll(warnings, send));
-    row.append(send);
+    row.append(run, send);
     nodes.push(row);
   }
   area.replaceChildren(...nodes);
+}
+
+/** Show a server run's progress in the review area until it ends. */
+async function followServerRun(api, jobId, area, unitWord) {
+  const line = el('p', 'muted small', 'Started in AveeCare…');
+  const bar = el('progress');
+  bar.max = 1;
+  bar.removeAttribute('value');
+  area.replaceChildren(bar, line);
+  return waitForServerRun(api, jobId, (run, err) => {
+    if (err) { line.textContent = 'Lost touch with AveeCare for a moment; the run keeps going there. Retrying…'; return; }
+    if (!run) return;
+    if (run.total) { bar.max = run.total; bar.value = run.done || 0; }
+    const count = run.total ? `(${run.done || 0} of ${run.total} ${unitWord})` : run.done ? `(${run.done} ${unitWord} so far)` : '';
+    line.textContent = `${run.message || 'Working…'} ${count}`.trim();
+  });
+}
+
+function runProblems(run) {
+  return (run?.problems || []).slice(0, 12).map((p) => (p.name ? `${p.name}: ${p.reason}` : p.reason));
+}
+
+async function runPayrollAndSend(warnings, btn) {
+  if (pay.busy) return;
+  pay.busy = true;
+  btn.disabled = true;
+  const area = $('pay-review');
+  try {
+    const started = await aveecare('payroll', 'startPayrollRunInBackground', {
+      periodStart: pay.range.start, periodEnd: pay.range.end, sendToQuickBooksDesktop: true, acknowledgedWarnings: warnings,
+    });
+    const run = await followServerRun('payroll', started.jobId, area, 'caregivers');
+    pay.check = null;
+    pay.preview = null;
+    if (run.superseded) { area.replaceChildren(callout('warn', 'Another run started in AveeCare. See the status panel above.')); return; }
+    const problems = runProblems(run);
+    if (run.state === 'done') {
+      await syncAfterQueue(area, run.message || 'Payroll ran and its hours were queued.');
+      if (problems.length) area.prepend(callout('warn', problems));
+      return;
+    }
+    const head = run.state === 'canceled' ? 'Stopped. What finished is kept in AveeCare.' : (run.message || 'The run stopped.');
+    area.replaceChildren(callout(run.state === 'canceled' ? 'warn' : 'bad', [head, ...problems]));
+  } catch (e) {
+    area.replaceChildren(callout('bad', errText(e)));
+  } finally {
+    pay.busy = false;
+    btn.disabled = false;
+  }
 }
 
 async function sendPayroll(warnings, btn) {
@@ -204,7 +258,7 @@ async function sendPayroll(warnings, btn) {
   const area = $('pay-review');
   try {
     const sel = paySelection();
-    const res = await aveecare('payroll', 'queueVisitsForQuickBooksDesktop', {
+    const res = await queueHoursInRounds({
       ...sel,
       acknowledgedWarnings: warnings,
       choiceNote: pay.check?.blocked > 0
@@ -225,6 +279,27 @@ async function sendPayroll(warnings, btn) {
     pay.busy = false;
     btn.disabled = false;
   }
+}
+
+/**
+ * queueVisitsForQuickBooksDesktop finishes in rounds: each round stamps until
+ * its deadline and hands back the visits it never tried; later rounds name only
+ * those and add to round one's receipt (api.ts queueVisitsForQuickBooksDesktop).
+ */
+async function queueHoursInRounds(first) {
+  let res = await aveecare('payroll', 'queueVisitsForQuickBooksDesktop', { ...first, rounds: true });
+  let queued = res?.queued || 0;
+  const blocksQueued = res?.blocksQueued || 0;
+  const recordId = res?.runRecordId;
+  let left = res?.remainingVisitIds || [];
+  for (let i = 0; left.length && i < 200; i += 1) {
+    res = await aveecare('payroll', 'queueVisitsForQuickBooksDesktop', { visitIds: left, rounds: true, ...(recordId ? { continueRecordId: recordId } : {}) });
+    queued += res?.queued || 0;
+    const next = res?.remainingVisitIds || [];
+    if (next.length >= left.length) throw new Error(`Sending stopped making progress with ${plural(next.length, 'visit', 'visits')} left. ${plural(queued, 'item was', 'items were')} queued; send again for the rest.`);
+    left = next;
+  }
+  return { queued, blocksQueued };
 }
 
 // ---------- invoices ----------
@@ -287,13 +362,47 @@ function renderInvoicePreview() {
   if (notes.length) nodes.push(callout('warn', notes));
   if (clients.length) {
     const row = el('div', 'send-actions');
-    const go = el('button', 'btn primary', `Create ${plural(clients.length, 'invoice', 'invoices')}`);
+    const all = el('button', 'btn primary', `Create ${plural(clients.length, 'invoice', 'invoices')} and send`);
+    all.dataset.analyticsId = 'qbc-inv-create-send';
+    all.title = 'Creates the invoices in AveeCare and sends them to QuickBooks. It keeps going in AveeCare even if you close this window.';
+    all.addEventListener('click', () => createAndSendInvoices(clients, all));
+    const go = el('button', 'btn', 'Create and review first');
     go.dataset.analyticsId = 'qbc-inv-create';
     go.addEventListener('click', () => createInvoices(clients, go));
-    row.append(go, el('span', 'muted small', 'You review them before anything goes to QuickBooks.'));
+    row.append(all, go);
     nodes.push(row);
   }
   area.replaceChildren(...nodes);
+}
+
+async function createAndSendInvoices(clients, btn) {
+  if (inv.busy) return;
+  inv.busy = true;
+  btn.disabled = true;
+  const area = $('inv-review');
+  try {
+    const names = Object.fromEntries(clients.map((c) => [c.patientId, c.patientName]));
+    const started = await aveecare('billing', 'startInvoiceRunInBackground', {
+      startDate: inv.range.start, endDate: inv.range.end, patientIds: clients.map((c) => c.patientId), names,
+      runId: crypto.randomUUID(), sendToQuickBooksDesktop: true,
+    });
+    const run = await followServerRun('billing', started.jobId, area, 'clients');
+    inv.preview = null;
+    if (run.superseded) { area.replaceChildren(callout('warn', 'Another run started in AveeCare. See the status panel above.')); return; }
+    const problems = runProblems(run);
+    if (run.state === 'done') {
+      await syncAfterQueue(area, run.message || 'Invoices made and queued.');
+      if (problems.length) area.prepend(callout('warn', problems));
+      return;
+    }
+    const head = run.state === 'canceled' ? 'Stopped. Invoices already made are kept; remove them in Recent sends or undo the run in AveeCare.' : (run.message || 'The run stopped.');
+    area.replaceChildren(callout(run.state === 'canceled' ? 'warn' : 'bad', [head, ...problems]));
+  } catch (e) {
+    area.replaceChildren(callout('bad', errText(e)));
+  } finally {
+    inv.busy = false;
+    btn.disabled = false;
+  }
 }
 
 async function createInvoices(clients, btn) {
@@ -402,7 +511,13 @@ async function sendInvoices(ids, warnings, btn) {
   inv.busy = true;
   btn.disabled = true;
   try {
-    const res = await aveecare('billing', 'qbd-queue-invoices', { invoiceIds: ids, ...(warnings.length ? { acknowledgedWarnings: warnings } : {}) });
+    let res = await aveecare('billing', 'qbd-queue-invoices', { invoiceIds: ids, rounds: true, ...(warnings.length ? { acknowledgedWarnings: warnings } : {}) });
+    for (let i = 0; (res?.remainingInvoiceIds || []).length && i < 200; i += 1) {
+      const left = res.remainingInvoiceIds;
+      const more = await aveecare('billing', 'qbd-queue-invoices', { invoiceIds: left, rounds: true });
+      if ((more?.remainingInvoiceIds || []).length >= left.length) throw new Error('Sending stopped making progress. Send again for the rest.');
+      res = { ...more, queued: (res.queued || 0) + (more?.queued || 0) };
+    }
     const n = res?.queued || 0;
     inv.created = null;
     if (n === 0) {

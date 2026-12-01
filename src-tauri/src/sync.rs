@@ -7,7 +7,7 @@
 //! records what landed; it also describes each step in words, which is what
 //! the activity list shows.
 
-use crate::api::{ApiError, ConnectorApi, NextRequest, OpenRequest, Plan, StepResult};
+use crate::api::{ApiError, ConnectorApi, NextRequest, NextXml, OpenRequest, Plan, StepResult};
 use crate::config::{PROBE_QBXML_VERSION, QB_APP_ID, QB_APP_NAME};
 use crate::qb::host::{host_query_xml, parse_host, split_version, HostInfo};
 use crate::qb::{QbError, QbErrorKind, QbTransport};
@@ -18,6 +18,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 /// The most requests one run will carry. A real fortnight is a few hundred;
 /// this only stops a server bug from looping forever.
 const MAX_STEPS: usize = 5000;
+/// How long the Connector waits, in one stretch, for AveeCare to build the
+/// next batch before it calls the run stopped. A round of 1,000 visits builds
+/// in well under a minute; this is the "something is wrong" line.
+const MAX_WAIT_MS: u64 = 180_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -113,6 +117,9 @@ pub enum SyncEvent {
     Started { mode: String, plan: Plan },
     #[serde(rename_all = "camelCase")]
     Step { index: u32, percent: i32, result: Option<StepResult> },
+    /// AveeCare is building the next batch on the server; the Connector waits.
+    #[serde(rename_all = "camelCase")]
+    Preparing { waited_ms: u64 },
     Finishing,
 }
 
@@ -127,6 +134,13 @@ pub struct SyncContext<'a> {
     /// the person has said this file is right (`allow_file`).
     pub expected_file: Option<&'a str>,
     pub allow_file: Option<&'a str>,
+    /// Waits between "still building" answers (a real sleep; instant in tests).
+    pub sleep: &'a dyn Fn(u64),
+}
+
+/// The real wait: a thread sleep.
+pub fn thread_sleep(ms: u64) {
+    std::thread::sleep(std::time::Duration::from_millis(ms));
 }
 
 fn now() -> String {
@@ -298,6 +312,7 @@ pub fn run_sync(ctx: &SyncContext, transport: &mut dyn QbTransport, on_event: &m
     let mut canceled = false;
     let mut server_said_stop = false;
     let mut first = true;
+    let mut waited_ms: u64 = 0;
     for index in 0..MAX_STEPS {
         if ctx.cancel.load(Ordering::SeqCst) {
             canceled = true;
@@ -329,11 +344,34 @@ pub fn run_sync(ctx: &SyncContext, transport: &mut dyn QbTransport, on_event: &m
             }
         };
         first = false;
-        if request.is_empty() {
-            // Nothing more to send, or the server stopped the run: getLastError says which.
-            server_said_stop = true;
-            break;
-        }
+        let request = match request {
+            NextXml::Xml(x) => {
+                waited_ms = 0;
+                x
+            }
+            NextXml::Wait(ms) => {
+                // The next batch is being built on the server: wait, then ask again.
+                if waited_ms >= MAX_WAIT_MS {
+                    stopped = Some(RunProblem {
+                        source: "aveecare".into(),
+                        code: "BUILD_TOO_SLOW".into(),
+                        title: "AveeCare took too long to prepare the next batch.".into(),
+                        fix: "Anything that landed before this is safe and will not be sent twice. Sync again in a few minutes; if it happens again, contact AveeCare support.".into(),
+                        raw: String::new(),
+                    });
+                    break;
+                }
+                on_event(SyncEvent::Preparing { waited_ms });
+                (ctx.sleep)(ms);
+                waited_ms += ms;
+                continue;
+            }
+            NextXml::Done => {
+                // Nothing more to send, or the server stopped the run: getLastError says which.
+                server_said_stop = true;
+                break;
+            }
+        };
 
         rec.requests += 1;
         let (response, hresult, message) = match transport.process(&request) {
@@ -356,10 +394,15 @@ pub fn run_sync(ctx: &SyncContext, transport: &mut dyn QbTransport, on_event: &m
         };
         match ctx.api.receive_response_xml(&token, &ticket, &response, &hresult, &message) {
             Ok(answer) => {
-                if let Some(r) = answer.result.clone() {
-                    rec.steps.push(r);
+                // A batch settles many lines: every one is recorded and shown.
+                let lines = answer.lines();
+                if lines.is_empty() {
+                    on_event(SyncEvent::Step { index: index as u32, percent: answer.percent, result: None });
                 }
-                on_event(SyncEvent::Step { index: index as u32, percent: answer.percent, result: answer.result });
+                for r in lines {
+                    rec.steps.push(r.clone());
+                    on_event(SyncEvent::Step { index: index as u32, percent: answer.percent, result: Some(r) });
+                }
                 if answer.percent < 0 {
                     server_said_stop = true;
                     break;
@@ -454,6 +497,8 @@ pub mod tests {
         pub auth_error: Option<ApiError>,
         pub mode: String,
         pub closing_results: Mutex<Vec<StepResult>>,
+        /// Extra lines the next answer carries, as a batch answer does.
+        pub batch_extra: Mutex<Vec<StepResult>>,
     }
 
     impl FakeApi {
@@ -467,6 +512,7 @@ pub mod tests {
                 auth_error: None,
                 mode: "timesheet".into(),
                 closing_results: Mutex::new(vec![]),
+                batch_extra: Mutex::new(vec![]),
             }
         }
         fn note(&self, c: &str) {
@@ -486,16 +532,23 @@ pub mod tests {
             }
             Ok(OpenedSession { ticket: "T1".into(), mode: self.mode.clone(), plan: Plan { timesheet_lines: 2, visits: 2, invoices: 1, payments: 0, ..Default::default() } })
         }
-        fn send_request_xml(&self, _t: &str, ticket: &str, req: &NextRequest) -> Result<String, ApiError> {
+        fn send_request_xml(&self, _t: &str, ticket: &str, req: &NextRequest) -> Result<NextXml, ApiError> {
             assert_eq!(ticket, "T1");
             self.note(&format!("send {}.{}", req.major, req.minor));
-            Ok(self.requests.lock().unwrap().pop().unwrap_or_default())
+            let next = self.requests.lock().unwrap().pop().unwrap_or_default();
+            if let Some(ms) = next.strip_prefix("WAIT:") {
+                return Ok(NextXml::Wait(ms.parse().unwrap_or(100)));
+            }
+            Ok(if next.is_empty() { NextXml::Done } else { NextXml::Xml(next) })
         }
         fn receive_response_xml(&self, _t: &str, _ticket: &str, response: &str, hresult: &str, message: &str) -> Result<StepAnswer, ApiError> {
             self.note("receive");
             self.responses.lock().unwrap().push((response.into(), hresult.into(), message.into()));
             let (percent, result) = self.results.lock().unwrap().pop().unwrap_or((100, None));
-            Ok(StepAnswer { percent, result })
+            // A batch answer: the fake's extra lines ride along with the first.
+            let mut results: Vec<StepResult> = result.clone().into_iter().collect();
+            results.extend(self.batch_extra.lock().unwrap().drain(..));
+            Ok(StepAnswer { percent, result, results })
         }
         fn get_last_error(&self, _t: &str, _ticket: &str) -> Result<String, ApiError> {
             self.note("getLastError");
@@ -530,10 +583,63 @@ pub mod tests {
     fn run(api: &FakeApi, qb: &mut FakeTransport) -> (RunRecord, Vec<SyncEvent>) {
         let cancel = AtomicBool::new(false);
         let token = || Ok("tok".to_string());
-        let ctx = SyncContext { api, token: &token, cancel: &cancel, trigger: "manual", expected_file: None, allow_file: None };
+        let ctx = SyncContext { api, token: &token, cancel: &cancel, trigger: "manual", expected_file: None, allow_file: None, sleep: &|_ms: u64| {} };
         let mut events = vec![];
         let rec = run_sync(&ctx, qb, &mut |e| events.push(e));
         (rec, events)
+    }
+
+    #[test]
+    fn a_wait_answer_waits_then_sends_the_batch() {
+        let api = FakeApi::new(&["WAIT:400", "WAIT:400", "<batch/>"], vec![(100, Some(step("hours", "landed", Some(60.0), None)))]);
+        // The batch answer settles three visits at once.
+        *api.batch_extra.lock().unwrap() = vec![step("hours", "landed", Some(30.0), None), step("hours", "landed", Some(90.0), None)];
+        let mut qb = FakeTransport::new(r"C:\Files\Angels.QBW").answer(Ok(ok_response("TimeTrackingAddRs")));
+        let cancel = AtomicBool::new(false);
+        let token = || Ok("tok".to_string());
+        let slept = std::sync::Mutex::new(Vec::<u64>::new());
+        let sleep = |ms: u64| slept.lock().unwrap().push(ms);
+        let ctx = SyncContext { api: &api, token: &token, cancel: &cancel, trigger: "manual", expected_file: None, allow_file: None, sleep: &sleep };
+        let mut events = vec![];
+        let rec = run_sync(&ctx, &mut qb, &mut |e| events.push(e));
+        assert_eq!(rec.status, RunStatus::Completed);
+        assert_eq!(*slept.lock().unwrap(), vec![400, 400]);
+        // Only the batch went to QuickBooks: the waits sent nothing.
+        assert_eq!(rec.requests, 1);
+        // Every line of the batch is recorded and counted.
+        assert_eq!(rec.steps.len(), 3);
+        assert_eq!(rec.totals.hours_minutes_landed, 180.0);
+        assert_eq!(events.iter().filter(|e| matches!(e, SyncEvent::Preparing { .. })).count(), 2);
+        assert_eq!(events.iter().filter(|e| matches!(e, SyncEvent::Step { result: Some(_), .. })).count(), 3);
+    }
+
+    #[test]
+    fn waiting_too_long_stops_the_run_and_closes_the_session() {
+        let waits: Vec<String> = (0..200).map(|_| "WAIT:5000".to_string()).collect();
+        let refs: Vec<&str> = waits.iter().map(|s| s.as_str()).collect();
+        let api = FakeApi::new(&refs, vec![]);
+        let mut qb = FakeTransport::new(r"C:\Files\Angels.QBW");
+        let (rec, _events) = run(&api, &mut qb);
+        assert_eq!(rec.status, RunStatus::Stopped);
+        assert_eq!(rec.problem.as_ref().map(|p| p.code.as_str()), Some("BUILD_TOO_SLOW"));
+        assert_eq!(rec.requests, 0);
+        // 180 s of 5 s waits, then the stop: the session is still closed.
+        assert!(api.calls.lock().unwrap().iter().any(|c| c == "close"));
+        assert_eq!(api.calls.lock().unwrap().iter().filter(|c| c.starts_with("send ")).count(), 37);
+    }
+
+    #[test]
+    fn cancel_while_waiting_stops_without_sending() {
+        let api = FakeApi::new(&["WAIT:400", "<batch/>"], vec![(100, Some(step("hours", "landed", Some(60.0), None)))]);
+        let mut qb = FakeTransport::new(r"C:\Files\Angels.QBW");
+        let cancel = AtomicBool::new(false);
+        let token = || Ok("tok".to_string());
+        let sleep = |_ms: u64| cancel.store(true, Ordering::SeqCst);
+        let ctx = SyncContext { api: &api, token: &token, cancel: &cancel, trigger: "manual", expected_file: None, allow_file: None, sleep: &sleep };
+        let rec = run_sync(&ctx, &mut qb, &mut |_| {});
+        assert_eq!(rec.status, RunStatus::Canceled);
+        assert_eq!(rec.requests, 0);
+        assert!(api.calls.lock().unwrap().iter().any(|c| c == "close"));
     }
 
     #[test]
@@ -686,7 +792,7 @@ pub mod tests {
         let mut qb = FakeTransport::new("C:\\a.QBW");
         let cancel = AtomicBool::new(false);
         let token = || Ok("tok".to_string());
-        let ctx = SyncContext { api: &api, token: &token, cancel: &cancel, trigger: "manual", expected_file: None, allow_file: None };
+        let ctx = SyncContext { api: &api, token: &token, cancel: &cancel, trigger: "manual", expected_file: None, allow_file: None, sleep: &|_ms: u64| {} };
         let rec = run_sync(&ctx, &mut qb, &mut |e| {
             if matches!(e, SyncEvent::Step { .. }) {
                 cancel.store(true, Ordering::SeqCst);
@@ -703,7 +809,7 @@ pub mod tests {
         let cancel = AtomicBool::new(false);
         let token = || Ok("tok".to_string());
         let mut qb = FakeTransport::new(r"C:\Q\Sample.QBW");
-        let ctx = SyncContext { api: &api, token: &token, cancel: &cancel, trigger: "manual", expected_file: Some(r"C:\Q\Angels.QBW"), allow_file: None };
+        let ctx = SyncContext { api: &api, token: &token, cancel: &cancel, trigger: "manual", expected_file: Some(r"C:\Q\Angels.QBW"), allow_file: None, sleep: &|_ms: u64| {} };
         let rec = run_sync(&ctx, &mut qb, &mut |_| {});
         assert_eq!(rec.status, RunStatus::Failed);
         assert_eq!(rec.problem.as_ref().unwrap().code, "wrongCompanyFile");

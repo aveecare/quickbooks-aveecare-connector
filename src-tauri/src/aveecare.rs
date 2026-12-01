@@ -52,6 +52,14 @@ pub fn allowed(api: Api, operation: &str) -> bool {
                 // card's own read and save.
                 | "getQuickBooksDesktopStatus"
                 | "saveQuickBooksDesktopPayrollItemMap"
+                // Whole runs the server finishes on its own (no request
+                // deadline), their progress and Cancel; live sync status and
+                // Pause/Resume sending (2026-12-01).
+                | "startPayrollRunInBackground"
+                | "getBackgroundRun"
+                | "cancelBackgroundRun"
+                | "getQuickBooksDesktopLiveStatus"
+                | "setQuickBooksDesktopPaused"
         ),
         Api::Billing => matches!(
             operation,
@@ -64,6 +72,9 @@ pub fn allowed(api: Api, operation: &str) -> bool {
                 | "qbd-finish-removals"
                 | "qbd-status"
                 | "qbd-save-invoice-settings"
+                | "startInvoiceRunInBackground"
+                | "getBackgroundRun"
+                | "cancelBackgroundRun"
         ),
     }
 }
@@ -175,6 +186,12 @@ mod tests {
         assert!(!allowed(Api::Payroll, "saveQuickBooksDesktopEmployeeMap"));
         assert!(!allowed(Api::Payroll, "disconnectQuickBooksDesktop"));
         assert!(allowed(Api::Billing, "createInvoicesForRange"));
+        assert!(allowed(Api::Payroll, "startPayrollRunInBackground"));
+        assert!(allowed(Api::Billing, "startInvoiceRunInBackground"));
+        assert!(allowed(Api::Payroll, "setQuickBooksDesktopPaused"));
+        assert!(allowed(Api::Payroll, "getQuickBooksDesktopLiveStatus"));
+        assert!(!allowed(Api::Billing, "startPayrollRunInBackground"));
+        assert!(!allowed(Api::Payroll, "runPayrollForPeriod"));
         assert!(!allowed(Api::Billing, "deleteInvoice"));
         assert!(!allowed(Api::Payroll, "createInvoicesForRange"));
         let r = AveeCareApi::new("http://127.0.0.1:1/graphql").call("t", Api::Billing, "deleteInvoice", &json!({}));

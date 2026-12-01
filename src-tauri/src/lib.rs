@@ -275,6 +275,7 @@ fn sync_on_this_thread(app: &AppHandle, state: &AppState, trigger: &str, allow_f
         trigger,
         expected_file: expected.as_deref(),
         allow_file: allow_file.as_deref(),
+        sleep: &sync::thread_sleep,
     };
     let mut emit = |e: SyncEvent| {
         let _ = app.emit("sync-event", &e);

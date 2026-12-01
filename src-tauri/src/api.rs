@@ -117,7 +117,32 @@ pub struct Closed {
 #[derive(Debug, Clone, PartialEq)]
 pub struct StepAnswer {
     pub percent: i32,
+    /// The first line's result (kept for older servers that send only this).
     pub result: Option<StepResult>,
+    /// Every line one answer settled: a batch is many visits, invoices or payments.
+    pub results: Vec<StepResult>,
+}
+
+impl StepAnswer {
+    /// Every line, from `results` when the server sends it, else the one `result`.
+    pub fn lines(&self) -> Vec<StepResult> {
+        if !self.results.is_empty() {
+            self.results.clone()
+        } else {
+            self.result.clone().into_iter().collect()
+        }
+    }
+}
+
+/// What the server hands the Connector next.
+#[derive(Debug, Clone, PartialEq)]
+pub enum NextXml {
+    /// A message for QuickBooks (one request or a batch of many).
+    Xml(String),
+    /// The next batch is still being built on the server: ask again after this many milliseconds.
+    Wait(u64),
+    /// Nothing more to send (or the server stopped the run: getLastError says which).
+    Done,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -139,7 +164,7 @@ pub struct NextRequest {
 pub trait ConnectorApi: Send + Sync {
     fn profile(&self, token: &str) -> Result<Profile, ApiError>;
     fn authenticate(&self, token: &str, req: &OpenRequest) -> Result<OpenedSession, ApiError>;
-    fn send_request_xml(&self, token: &str, ticket: &str, req: &NextRequest) -> Result<String, ApiError>;
+    fn send_request_xml(&self, token: &str, ticket: &str, req: &NextRequest) -> Result<NextXml, ApiError>;
     fn receive_response_xml(&self, token: &str, ticket: &str, response: &str, hresult: &str, message: &str) -> Result<StepAnswer, ApiError>;
     fn get_last_error(&self, token: &str, ticket: &str) -> Result<String, ApiError>;
     fn connection_error(&self, token: &str, ticket: &str, hresult: &str, message: &str) -> Result<(), ApiError>;
@@ -260,12 +285,15 @@ impl ConnectorApi for HttpConnectorApi {
                 "appVersion": APP_VERSION,
                 "companyFile": req.company_file,
                 "productName": req.product_name,
+                // Direct mode: far bigger batches, each round built on the server
+                // without a request deadline while the Connector waits.
+                "direct": true,
             }),
         )?;
         serde_json::from_value(v).map_err(|_| ApiError::Server("AveeCare's answer could not be read.".into()))
     }
 
-    fn send_request_xml(&self, token: &str, ticket: &str, req: &NextRequest) -> Result<String, ApiError> {
+    fn send_request_xml(&self, token: &str, ticket: &str, req: &NextRequest) -> Result<NextXml, ApiError> {
         let v = self.post(
             token,
             json!({
@@ -278,7 +306,7 @@ impl ConnectorApi for HttpConnectorApi {
                 "qbXMLMinorVers": req.minor,
             }),
         )?;
-        Ok(v.get("xml").and_then(|x| x.as_str()).unwrap_or("").to_string())
+        Ok(next_xml_of(&v))
     }
 
     fn receive_response_xml(&self, token: &str, ticket: &str, response: &str, hresult: &str, message: &str) -> Result<StepAnswer, ApiError> {
@@ -286,10 +314,7 @@ impl ConnectorApi for HttpConnectorApi {
             token,
             json!({ "action": "receiveResponseXML", "ticket": ticket, "response": response, "hresult": hresult, "message": message }),
         )?;
-        Ok(StepAnswer {
-            percent: v.get("percent").and_then(|p| p.as_i64()).unwrap_or(-1) as i32,
-            result: v.get("result").cloned().and_then(|r| serde_json::from_value(r).ok()),
-        })
+        Ok(step_answer_of(&v))
     }
 
     fn get_last_error(&self, token: &str, ticket: &str) -> Result<String, ApiError> {
@@ -363,5 +388,65 @@ mod tests {
         assert_eq!(r.outcome, "refused");
         assert_eq!(r.fix_path.as_deref(), Some("/settings?setting=qbd-caregiver-matching"));
         assert_eq!(r.status_code, 3140);
+    }
+}
+
+
+/// Read a sendRequestXML answer: a message, a wait, or nothing more.
+pub fn next_xml_of(v: &Value) -> NextXml {
+    if v.get("wait").and_then(|w| w.as_bool()) == Some(true) {
+        let ms = v.get("retryMs").and_then(|m| m.as_u64()).unwrap_or(500);
+        return NextXml::Wait(ms.clamp(100, 5_000));
+    }
+    match v.get("xml").and_then(|x| x.as_str()) {
+        Some(x) if !x.is_empty() => NextXml::Xml(x.to_string()),
+        _ => NextXml::Done,
+    }
+}
+
+/// Read a receiveResponseXML answer, every line of it.
+pub fn step_answer_of(v: &Value) -> StepAnswer {
+    let results: Vec<StepResult> = v
+        .get("results")
+        .and_then(|r| r.as_array())
+        .map(|a| a.iter().filter_map(|r| serde_json::from_value(r.clone()).ok()).collect())
+        .unwrap_or_default();
+    StepAnswer {
+        percent: v.get("percent").and_then(|p| p.as_i64()).unwrap_or(-1) as i32,
+        result: v.get("result").cloned().and_then(|r| serde_json::from_value(r).ok()),
+        results,
+    }
+}
+
+#[cfg(test)]
+mod answer_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn a_wait_answer_is_read_and_clamped() {
+        assert_eq!(next_xml_of(&json!({ "ok": true, "xml": "", "wait": true, "retryMs": 400 })), NextXml::Wait(400));
+        assert_eq!(next_xml_of(&json!({ "ok": true, "xml": "", "wait": true, "retryMs": 60_000 })), NextXml::Wait(5_000));
+        assert_eq!(next_xml_of(&json!({ "ok": true, "xml": "", "wait": true })), NextXml::Wait(500));
+    }
+
+    #[test]
+    fn xml_and_done_are_told_apart() {
+        assert_eq!(next_xml_of(&json!({ "ok": true, "xml": "<QBXML/>" })), NextXml::Xml("<QBXML/>".into()));
+        assert_eq!(next_xml_of(&json!({ "ok": true, "xml": "" })), NextXml::Done);
+        assert_eq!(next_xml_of(&json!({ "ok": true })), NextXml::Done);
+    }
+
+    #[test]
+    fn every_line_of_a_batch_is_kept() {
+        let line = |t: &str| json!({ "kind": "hours", "outcome": "landed", "title": t, "statusCode": 0 });
+        let a = step_answer_of(&json!({ "percent": 40, "result": line("a"), "results": [line("a"), line("b"), line("c")] }));
+        assert_eq!(a.lines().len(), 3);
+        assert_eq!(a.lines()[2].title, "c");
+        // An older server sends only `result`.
+        let old = step_answer_of(&json!({ "percent": 40, "result": line("a") }));
+        assert_eq!(old.lines().len(), 1);
+        let none = step_answer_of(&json!({ "percent": 100 }));
+        assert!(none.lines().is_empty());
     }
 }

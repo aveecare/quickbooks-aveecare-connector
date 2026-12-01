@@ -8,6 +8,7 @@
   <script src="app.js" defer></script>
   <script src="send.js" defer></script>
   <script src="travel.js" defer></script>
+  <script src="live.js" defer></script>
 </head>
 <body>
   <!-- Loading -->
@@ -82,6 +83,9 @@
         <button role="tab" data-tab="settings" data-analytics-id="qbc-tab-settings">Settings</button>
       </nav>
     </header>
+
+    <!-- What is happening now, on every tab (ui/live.js) -->
+    <div id="live-status" class="card live-card" aria-live="polite" hidden></div>
 
     <!-- Sync tab -->
     <section id="tab-sync" class="tab">
