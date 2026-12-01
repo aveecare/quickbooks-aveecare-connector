@@ -12,6 +12,8 @@ const LIVE_POLL_MS = 4000;
 const RUN_STALL_MS = 90_000;
 /** A sync session whose last message is this old has gone quiet. */
 const SESSION_QUIET_MS = 120_000;
+/** A press waiting on a server run stops waiting once it has been silent this long. */
+const WAIT_GIVE_UP_MS = 180_000;
 
 const live = { data: null, error: null, timer: null, busy: false, signedIn: false };
 
@@ -185,6 +187,13 @@ async function waitForServerRun(api, jobId, onTick) {
     if (run?.jobId && run.jobId !== jobId) return { ...run, superseded: true };
     onTick?.(run, null);
     if (run?.state && run.state !== 'running') { pollLiveSoon(0); return run; }
+    // A run whose heartbeat stopped will never leave 'running' on its own: hand
+    // the buttons back and say so, instead of polling forever.
+    const beat = Date.parse(run?.heartbeatAt || run?.startedAt || '');
+    if (run?.state === 'running' && Number.isFinite(beat) && Date.now() - beat > WAIT_GIVE_UP_MS) {
+      pollLiveSoon(0);
+      return { ...run, stalled: true, message: 'This run stopped answering on AveeCare’s server. What finished is kept. Cancel it from the status panel and run it again; nothing is done twice.' };
+    }
     await new Promise((r) => setTimeout(r, 1500));
   }
 }

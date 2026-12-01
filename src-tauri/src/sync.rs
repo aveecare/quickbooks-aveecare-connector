@@ -21,7 +21,9 @@ const MAX_STEPS: usize = 5000;
 /// How long the Connector waits, in one stretch, for AveeCare to build the
 /// next batch before it calls the run stopped. A round of 1,000 visits builds
 /// in well under a minute; this is the "something is wrong" line.
-const MAX_WAIT_MS: u64 = 180_000;
+/// At least the server's ROUND_BUILD_STALL_MS (lib/qbwc/session-plan.ts, 5 min): a build
+/// the server still counts as alive is never abandoned here.
+const MAX_WAIT_MS: u64 = 300_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -623,9 +625,9 @@ pub mod tests {
         assert_eq!(rec.status, RunStatus::Stopped);
         assert_eq!(rec.problem.as_ref().map(|p| p.code.as_str()), Some("BUILD_TOO_SLOW"));
         assert_eq!(rec.requests, 0);
-        // 180 s of 5 s waits, then the stop: the session is still closed.
+        // 300 s of 5 s waits (MAX_WAIT_MS), then the stop: the session is still closed.
         assert!(api.calls.lock().unwrap().iter().any(|c| c == "close"));
-        assert_eq!(api.calls.lock().unwrap().iter().filter(|c| c.starts_with("send ")).count(), 37);
+        assert_eq!(api.calls.lock().unwrap().iter().filter(|c| c.starts_with("send ")).count(), 61);
     }
 
     #[test]

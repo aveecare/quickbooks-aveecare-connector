@@ -153,3 +153,20 @@ test('Send to QuickBooks for invoices finishes every round', async () => {
   assert.deepEqual(sends[1], { invoiceIds: ['i21', 'i22'], rounds: true });
   assert.match(textOf(ctx.els['inv-review']), /22 invoices queued/);
 });
+test('a server run whose heartbeat stopped hands the buttons back with a sentence instead of polling forever', async () => {
+  const old = new Date(Date.now() - 10 * 60_000).toISOString();
+  let reads = 0;
+  const ctx = sandbox((api, op) => {
+    if (op === 'startPayrollRunInBackground') return { jobId: 'job-3' };
+    if (op === 'getBackgroundRun') { reads += 1; return { jobId: 'job-3', state: 'running', done: 5, total: null, heartbeatAt: old, startedAt: old, problems: [] }; }
+    return {};
+  });
+  vm.runInContext(`pay.range = { start: '2026-11-08', end: '2026-11-21' }`, ctx);
+  const btn = node('button');
+  await vm.runInContext(`runPayrollAndSend([], __btn)`, Object.assign(ctx, { __btn: btn }));
+  assert.equal(reads, 1, 'one read of a silent run is enough');
+  assert.match(textOf(ctx.els['pay-review']), /stopped answering/);
+  assert.ok(!ctx.calls.some((c) => c[0] === 'startSync'), 'a stalled run never starts a sync');
+  assert.equal(btn.disabled, false);
+  assert.equal(vm.runInContext('pay.busy', ctx), false);
+});
