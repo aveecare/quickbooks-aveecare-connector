@@ -103,16 +103,22 @@ under the sign-in form) and enter the server address.
 
 ## Release
 
-One command, from a clean `main`:
+Every push to `main` publishes a release. The `release` workflow
+(`.github/workflows/release.yml`) runs the unit tests, takes the next version (one patch above
+the highest `v1.2.3` tag, e.g. 0.1.4 after 0.1.3), builds the NSIS and MSI installers with that
+version, tags the commit and publishes the GitHub release with `latest.json`, which installed
+copies pick up as an update. Pushes that change only `.md` files do not release. The version is
+stamped into the build only; `package.json` is not bumped on `main`.
+
+For a minor or major jump, from a clean `main`:
 
 ```powershell
 pwsh -File scripts/release.ps1 -Version 0.2.0
 ```
 
-It bumps the version, commits, stores the updater key as the `TAURI_SIGNING_PRIVATE_KEY`
-repository secret the first time, and pushes the tag. The `release` workflow
-(`.github/workflows/release.yml`) runs the unit tests, builds the NSIS and MSI installers, and
-publishes the GitHub release with `latest.json`.
+It sets that version in `package.json` and `Cargo.toml`, commits, stores the updater key as the
+`TAURI_SIGNING_PRIVATE_KEY` repository secret the first time, and pushes `main`; patch releases
+then continue from 0.2.0.
 
 ### Auto-update
 

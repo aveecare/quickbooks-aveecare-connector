@@ -1,5 +1,8 @@
-# Builds the Windows installers and publishes a GitHub release when a version
-# tag (v1.2.3) is pushed. The release carries latest.json, which the app's
+# Every push to main builds the Windows installers and publishes a GitHub release
+# with the next version: one patch above the highest v1.2.3 tag (0.1.0 -> 0.1.1),
+# or the package.json version when that is higher (bump minor/major there by hand).
+# scripts/next-version.ps1 works the number out; it is stamped into the build only,
+# never committed back. The release carries latest.json, which the app's
 # auto-updater reads from releases/latest/download/latest.json.
 #
 # Needs one repository secret: TAURI_SIGNING_PRIVATE_KEY (the updater signing
@@ -9,7 +12,15 @@ name: release
 
 on:
   push:
-    tags: ['v*']
+    branches: [main]
+    paths-ignore: ['**.md']
+  workflow_dispatch:
+
+# One release at a time, so two quick pushes never compute the same version.
+# A push that arrives while one is building waits; only the newest waiting one runs.
+concurrency:
+  group: release
+  cancel-in-progress: false
 
 permissions:
   contents: write
@@ -29,25 +40,31 @@ jobs:
 
   release:
     needs: test
-    # Only a version tag publishes, so no branch build is ever signed and released.
-    if: startsWith(github.ref, 'refs/tags/v')
+    # Only main publishes (a manual run from another branch just tests).
+    if: github.ref == 'refs/heads/main'
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: swatinem/rust-cache@v2
         with:
-          workspaces: src-tauri
-      - name: Tag matches the app version
+          fetch-depth: 0 # all tags, to find the highest version
+      - name: Next version
+        id: version
         shell: pwsh
         run: |
-          $version = (Get-Content package.json | ConvertFrom-Json).version
-          if ("v$version" -ne "${{ github.ref_name }}") {
-            throw "Tag ${{ github.ref_name }} does not match package.json version $version"
-          }
+          $version = ./scripts/next-version.ps1 -Apply
+          if (-not $version) { Write-Host 'This commit is already released.' }
+          "version=$version" >> $env:GITHUB_OUTPUT
+      - uses: dtolnay/rust-toolchain@stable
+        if: steps.version.outputs.version != ''
+      - uses: swatinem/rust-cache@v2
+        if: steps.version.outputs.version != ''
+        with:
+          workspaces: src-tauri
       - name: Tauri CLI
+        if: steps.version.outputs.version != ''
         run: cargo install tauri-cli --version "^2" --locked
       - uses: tauri-apps/tauri-action@v0
+        if: steps.version.outputs.version != ''
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
@@ -55,8 +72,9 @@ jobs:
         with:
           projectPath: .
           tauriScript: cargo tauri
-          tagName: ${{ github.ref_name }}
-          releaseName: AveeCare QuickBooks Connector ${{ github.ref_name }}
+          tagName: v${{ steps.version.outputs.version }}
+          commitish: ${{ github.sha }}
+          releaseName: AveeCare QuickBooks Connector v${{ steps.version.outputs.version }}
           releaseBody: |
             Download **AveeCare QuickBooks Connector_x.y.z_x64-setup.exe** and run it on the computer where QuickBooks Desktop is installed.
 

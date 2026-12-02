@@ -1,18 +1,20 @@
 <#
 .SYNOPSIS
-  Publish a release of the AveeCare QuickBooks Connector: one command.
+  Publish a release of the AveeCare QuickBooks Connector with a chosen version.
 
 .DESCRIPTION
+  Every push to main already publishes the next patch version (see
+  .github/workflows/release.yml), so this script is only for a minor or major jump,
+  and for storing the signing key the first time.
   1. Checks the working tree is clean and on main.
   2. Sets the version in package.json and src-tauri/Cargo.toml (when -Version is given) and commits it.
   3. The first time only: stores the updater signing key as the repository secret
      TAURI_SIGNING_PRIVATE_KEY (from -KeyPath), so GitHub Actions can sign updates.
-  4. Pushes main and the tag v<version>. The "release" workflow builds the
-     installers and publishes the GitHub release with latest.json.
+  4. Pushes main. The "release" workflow builds the installers, tags v<version> and
+     publishes the GitHub release with latest.json.
 
 .EXAMPLE
-  pwsh -File scripts/release.ps1                 # release the version already in package.json
-  pwsh -File scripts/release.ps1 -Version 0.2.0  # bump, commit, release
+  pwsh -File scripts/release.ps1 -Version 0.2.0  # bump, commit, push: releases 0.2.0
 
 .NOTES
   Needs git and the GitHub CLI (gh) signed in with push rights to aveecare/quickbooks-aveecare-connector.
@@ -20,7 +22,7 @@
   Losing it means installed copies can no longer auto-update (they must be reinstalled by hand).
 #>
 param(
-  [string]$Version,
+  [Parameter(Mandatory)][string]$Version,
   [string]$KeyPath = (Join-Path $HOME '.tauri\aveecare-qb-connector.key'),
   [string]$Repo = 'aveecare/quickbooks-aveecare-connector'
 )
@@ -54,8 +56,6 @@ if (-not ($secrets -match '^TAURI_SIGNING_PRIVATE_KEY\s')) {
   Write-Host 'Stored the updater signing key as the TAURI_SIGNING_PRIVATE_KEY secret.'
 }
 
-git tag -a $tag -m "AveeCare QuickBooks Connector $Version"
 git push origin main
-git push origin $tag
-Write-Host "Pushed $tag. Watch the build: gh run watch --repo $Repo"
+Write-Host "Pushed main; the release workflow publishes $tag. Watch the build: gh run watch --repo $Repo"
 Write-Host "Release page: https://github.com/$Repo/releases/tag/$tag"
