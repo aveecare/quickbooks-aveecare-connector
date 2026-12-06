@@ -41,6 +41,9 @@ pub struct AppState {
     updating: AtomicBool,
     cancel: Arc<AtomicBool>,
     last_auto: Mutex<Option<Instant>>,
+    /// The server's "new work queued" time this Connector last acted on
+    /// (payroll-api getQuickBooksDesktopWorkSignal). None until the first look.
+    last_signal: Mutex<Option<String>>,
 }
 
 impl AppState {
@@ -533,8 +536,47 @@ fn refresh_tray(app: &AppHandle, state: &AppState) {
     }
 }
 
-/// Automatic syncs on the chosen interval. Quiet when QuickBooks is not open:
-/// an automatic run that could not start adds nothing to the activity list.
+/// What the server says about new work: when it was last queued, and whether
+/// sending is paused. None when the look failed (offline, signed out, an older
+/// server without the operation): the Connector then syncs on its interval only.
+/// `qb_ready` tells AveeCare whether QuickBooks is open, so the page promises
+/// "within about 20 seconds" only when this Connector can actually send.
+fn work_signal(app: &AppHandle, state: &AppState, qb_ready: bool) -> Option<(Option<String>, bool)> {
+    let version = app.package_info().version.to_string();
+    let v = state
+        .session()
+        .aveecare(aveecare::Api::Payroll, "getQuickBooksDesktopWorkSignal", &json!({ "appVersion": version, "qbReady": qb_ready }))
+        .ok()?;
+    let at = v.get("signalAt").and_then(|x| x.as_str()).map(|s| s.to_string());
+    let paused = v.get("paused").and_then(|x| x.as_bool()).unwrap_or(false);
+    Some((at, paused))
+}
+
+/// Whether a work signal is one this Connector has not acted on yet.
+fn signal_is_new(seen: &Option<String>, signal: &Option<String>) -> bool {
+    match signal {
+        Some(at) => seen.as_deref() != Some(at.as_str()),
+        None => false,
+    }
+}
+
+/// With QuickBooks ready: sync now when the interval is due, or when the
+/// server's work signal moved since the last sync and sending is not paused.
+fn should_auto_sync(due: bool, signal: &Option<(Option<String>, bool)>, seen: &Option<String>) -> bool {
+    let fresh_work = match signal {
+        Some((at, paused)) => !paused && signal_is_new(seen, at),
+        None => false,
+    };
+    due || fresh_work
+}
+
+/// Automatic syncs. Every 20 seconds the Connector asks AveeCare whether new
+/// work was queued (Send, Undo, invoices, payments) and syncs AT ONCE when it
+/// was, so the office sees it in QuickBooks within about 20 seconds instead of
+/// at the next interval. The interval still runs, for retries and anything the
+/// signal missed. Quiet when QuickBooks is not open: an automatic run that
+/// could not start adds nothing to the activity list. Off (0 minutes) means
+/// the office syncs by hand only, and the Connector does not look either.
 fn auto_sync_loop(app: AppHandle) {
     std::thread::spawn(move || loop {
         std::thread::sleep(Duration::from_secs(20));
@@ -544,16 +586,63 @@ fn auto_sync_loop(app: AppHandle) {
             continue;
         }
         let due = state.last_auto.lock().unwrap().map(|t| t.elapsed() >= Duration::from_secs(minutes as u64 * 60)).unwrap_or(true);
-        if !due {
+        let qb = quickbooks_status_now();
+        let qb_ready = qb.state == "ready" || qb.state == "emulator";
+        let signal = work_signal(&app, &state, qb_ready);
+        if !qb_ready {
+            // Nothing can be sent; the look above told AveeCare so, and the
+            // signal stays unacted on, so the sync starts when QuickBooks opens.
+            continue;
+        }
+        if !should_auto_sync(due, &signal, &state.last_signal.lock().unwrap()) {
             continue;
         }
         *state.last_auto.lock().unwrap() = Some(Instant::now());
-        let qb = quickbooks_status_now();
-        if qb.state != "ready" && qb.state != "emulator" {
-            continue;
+        // Acted on: a sync that starts now carries everything queued up to it.
+        if let Some((at, _)) = signal {
+            if at.is_some() {
+                *state.last_signal.lock().unwrap() = at;
+            }
         }
         let _ = start_sync(&app, &state, "auto", None);
     });
+}
+
+#[cfg(test)]
+mod signal_tests {
+    use super::{should_auto_sync, signal_is_new};
+
+    #[test]
+    fn new_work_syncs_at_once_unless_paused() {
+        let seen = Some("2026-12-06T09:00:00.000Z".to_string());
+        let moved = Some((Some("2026-12-06T10:00:00.000Z".to_string()), false));
+        assert!(should_auto_sync(false, &moved, &seen));
+        let paused = Some((Some("2026-12-06T10:00:00.000Z".to_string()), true));
+        assert!(!should_auto_sync(false, &paused, &seen));
+        let same = Some((seen.clone(), false));
+        assert!(!should_auto_sync(false, &same, &seen));
+    }
+
+    #[test]
+    fn the_interval_still_runs_when_the_look_failed_or_nothing_moved() {
+        let seen = Some("x".to_string());
+        assert!(should_auto_sync(true, &None, &seen));
+        assert!(!should_auto_sync(false, &None, &seen));
+        assert!(should_auto_sync(true, &Some((seen.clone(), false)), &seen));
+    }
+
+    #[test]
+    fn a_signal_not_acted_on_is_new() {
+        assert!(signal_is_new(&None, &Some("2026-12-06T10:00:00.000Z".into())));
+        assert!(signal_is_new(&Some("2026-12-06T09:00:00.000Z".into()), &Some("2026-12-06T10:00:00.000Z".into())));
+    }
+
+    #[test]
+    fn the_same_signal_or_none_is_not() {
+        assert!(!signal_is_new(&Some("2026-12-06T10:00:00.000Z".into()), &Some("2026-12-06T10:00:00.000Z".into())));
+        assert!(!signal_is_new(&None, &None));
+        assert!(!signal_is_new(&Some("x".into()), &None));
+    }
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -578,6 +667,7 @@ pub fn run() {
             updating: AtomicBool::new(false),
             cancel: Arc::new(AtomicBool::new(false)),
             last_auto: Mutex::new(Some(Instant::now())),
+            last_signal: Mutex::new(None),
         })
         .invoke_handler(tauri::generate_handler![
             app_info,

@@ -59,6 +59,8 @@ pub fn allowed(api: Api, operation: &str) -> bool {
                 | "getBackgroundRun"
                 | "cancelBackgroundRun"
                 | "getQuickBooksDesktopLiveStatus"
+                // The 20-second look for new work (lib.rs auto_sync_loop).
+                | "getQuickBooksDesktopWorkSignal"
                 | "setQuickBooksDesktopPaused"
         ),
         Api::Billing => matches!(
@@ -190,6 +192,7 @@ mod tests {
         assert!(allowed(Api::Billing, "startInvoiceRunInBackground"));
         assert!(allowed(Api::Payroll, "setQuickBooksDesktopPaused"));
         assert!(allowed(Api::Payroll, "getQuickBooksDesktopLiveStatus"));
+        assert!(allowed(Api::Payroll, "getQuickBooksDesktopWorkSignal"));
         assert!(!allowed(Api::Billing, "startPayrollRunInBackground"));
         assert!(!allowed(Api::Payroll, "runPayrollForPeriod"));
         assert!(!allowed(Api::Billing, "deleteInvoice"));
