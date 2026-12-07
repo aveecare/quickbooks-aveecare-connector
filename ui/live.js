@@ -124,19 +124,32 @@ function renderLive() {
           ? `A sync from ${who} has gone quiet (last heard ${ago(s.lastActivityAt, d.now)}); it ends on its own and nothing it did is lost`
           : `A sync from ${who} is running${s.planSteps ? `: step ${s.step} of ${s.planSteps}` : ''}`);
       }
-      if (!parts.length) parts.push('Nothing waiting for QuickBooks.');
-      row.append(el('div', 'small', parts.join(' · ')));
-      const pause = el('button', 'btn quiet small-btn', d.pausedAt ? 'Resume sending' : 'Pause sending');
-      pause.dataset.analyticsId = d.pausedAt ? 'qbc-live-resume' : 'qbc-live-pause';
-      pause.addEventListener('click', () => setPaused(!d.pausedAt, pause));
-      row.append(pause);
-      nodes.push(row);
+      // Shown only while there is something to say: an idle "Nothing waiting"
+      // line sat above every screen for good and said nothing the sync card
+      // below does not (Cal, 2026-12-07). Pause is offered while work waits
+      // or a sync runs; Resume sits on the paused notice.
+      if (parts.length && !d.pausedAt) {
+        row.append(el('div', 'small', parts.join(' · ')));
+        const pause = el('button', 'btn quiet small-btn', 'Pause sending');
+        pause.dataset.analyticsId = 'qbc-live-pause';
+        pause.addEventListener('click', () => setPaused(true, pause));
+        row.append(pause);
+        nodes.push(row);
+      }
       if (d.pausedAt) {
-        nodes.push(el('div', 'callout warn small', `Sending to QuickBooks is paused (since ${ago(d.pausedAt, d.now)}). A running sync stops at its next message; nothing waiting is lost. Resume to carry on.`));
+        const paused = el('div', 'live-line callout warn small');
+        paused.append(el('div', 'small', `Sending to QuickBooks is paused (since ${ago(d.pausedAt, d.now)})${parts.length ? `: ${parts.join(' · ')}` : ''}. A running sync stops at its next message; nothing waiting is lost.`));
+        const resume = el('button', 'btn quiet small-btn', 'Resume sending');
+        resume.dataset.analyticsId = 'qbc-live-resume';
+        resume.addEventListener('click', () => setPaused(false, resume));
+        paused.append(resume);
+        nodes.push(paused);
       }
     }
   }
   area.replaceChildren(...nodes);
+  // Nothing running, waiting or paused: no empty card.
+  area.hidden = nodes.length === 0;
 }
 
 async function pollLive() {
