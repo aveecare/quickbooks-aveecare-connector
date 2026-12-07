@@ -170,3 +170,71 @@ test('a server run whose heartbeat stopped hands the buttons back with a sentenc
   assert.equal(btn.disabled, false);
   assert.equal(vm.runInContext('pay.busy', ctx), false);
 });
+
+test('a payroll review has Cancel beside its send buttons, and Cancel closes it with nothing sent', async () => {
+  const ctx = sandbox((api, op) => {
+    if (op === 'validateQuickBooksDesktopRun') return { total: 2, ready: 2, blocked: 0, readyVisitIds: ['v1', 'v2'] };
+    if (op === 'previewQuickBooksDesktopTimesheet') return { lineCount: 2, employees: [] };
+    return {};
+  });
+  ctx.setInterval = () => 0;
+  ctx.clearInterval = () => {};
+  ctx.els['pay-start'] = Object.assign(node('input'), { value: '2026-11-08' });
+  ctx.els['pay-end'] = Object.assign(node('input'), { value: '2026-11-21' });
+  await vm.runInContext('reviewPayroll()', ctx);
+  const area = ctx.els['pay-review'];
+  const cancel = find(area, (n) => n.tag === 'button' && n.textContent === 'Cancel');
+  assert.ok(cancel, 'Cancel button');
+  assert.ok(find(area, (n) => n.textContent === 'Run payroll and send'));
+  cancel.click();
+  assert.equal(area.children.length, 0);
+  assert.equal(ctx.calls.filter((c) => /startPayrollRun|queueQuickBooksDesktop/.test(c[1] || '')).length, 0);
+});
+
+test('Match payroll copies the payroll dates into Invoices, and shows only when they differ', () => {
+  const ctx = sandbox(() => ({}));
+  const input = (v) => Object.assign(node('input'), { value: v, dispatchEvent() {} });
+  Object.assign(ctx.els, { 'pay-start': input('2026-11-08'), 'pay-end': input('2026-11-21'), 'inv-start': input('2026-11-01'), 'inv-end': input('2026-11-14') });
+  ctx.Event = class { constructor(t) { this.type = t; } };
+  vm.runInContext('renderMatchLinks()', ctx);
+  const link = find(ctx.els['inv-match'], (n) => n.className === 'match-link');
+  assert.match(textOf(link), /Match payroll/);
+  link.click();
+  assert.equal(ctx.els['inv-start'].value, '2026-11-08');
+  assert.equal(ctx.els['inv-end'].value, '2026-11-21');
+  vm.runInContext('renderMatchLinks()', ctx);
+  assert.equal(ctx.els['inv-match'].children.length, 0);
+  assert.equal(ctx.els['pay-match'].children.length, 0);
+});
+
+test('Remove them answers at once with a count, before the server has queued anything', async () => {
+  let release;
+  const gate = new Promise((r) => { release = r; });
+  const ctx = sandbox(async (api, op) => {
+    if (op === 'queueQuickBooksDesktopChanges') { await gate; return { jobId: 'j', queued: [{}, {}], refused: [], remaining: [] }; }
+    return { batches: [], changes: [] };
+  });
+  const area = node('div');
+  const btn = node('button');
+  const records = [{ recordType: 'visit', recordId: 'a', label: 'A' }, { recordType: 'visit', recordId: 'b', label: 'B' }];
+  ctx.__args = { batch: { kind: 'payroll' }, records, area, btn };
+  const done = vm.runInContext('removeRecords(__args.batch, __args.records, "delete", __args.btn, __args.area)', ctx);
+  assert.match(textOf(area), /Removing 2 records: 0 of 2 queued/);
+  assert.equal(btn.disabled, true);
+  release();
+  await done;
+});
+
+test('the "queued, syncing now" note goes away once the sync finishes', async () => {
+  const ctx = sandbox(() => ({ batches: [], changes: [] }));
+  let onFinished;
+  ctx.listen = (name, fn) => { if (name === 'sync-finished') onFinished = fn; };
+  vm.runInContext('initSendTab()', ctx);
+  await vm.runInContext('syncAfterQueue($("pay-review"), "Payroll ran and 324 visits were queued.")', ctx);
+  const area = ctx.els['pay-review'];
+  assert.match(textOf(area), /Syncing now/);
+  // The stub nodes are always "connected".
+  for (const c of area.children) c.isConnected = true;
+  onFinished();
+  assert.equal(area.children.length, 0);
+});

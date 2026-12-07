@@ -58,18 +58,65 @@ function fixLink(label, path) {
   return b;
 }
 
+/**
+ * Notes that only matter until the next sync ends ("queued, going over at the
+ * next sync"). Once a sync finishes they are stale, so they go (Cal,
+ * 2026-12-07: they sat there for good after everything had landed).
+ */
+const clearOnSyncFinished = new Set();
+
+function noteUntilSynced(area, node) {
+  area.replaceChildren(node);
+  clearOnSyncFinished.add({ area, node });
+}
+
 /** After queueing: sync now if QuickBooks can take it, or say how. */
 async function syncAfterQueue(area, queuedSentence) {
   await refreshQuickBooks();
   const qb = state.quickbooks?.state;
   if (qb === 'ready' || qb === 'emulator') {
     // The review card would still say "not in QuickBooks yet" with a Send button.
-    area.replaceChildren(callout('ok', `${queuedSentence} Syncing now; the Sync tab shows what landed.`));
+    noteUntilSynced(area, callout('ok', `${queuedSentence} Syncing now; the Sync tab shows what landed.`));
     showTab('sync');
     startSync();
     return;
   }
-  area.replaceChildren(callout('ok', `${queuedSentence} ${state.quickbooks?.title || ''} Open QuickBooks, then press Sync now.`.trim()));
+  noteUntilSynced(area, callout('ok', `${queuedSentence} ${state.quickbooks?.title || ''} Open QuickBooks, then press Sync now.`.trim()));
+}
+
+/** "Checking with AveeCare…" that says what it is on and for how long, with a way out. */
+function checkingLine(area, onCancel) {
+  const row = el('div', 'checking');
+  const text = el('span', 'muted small', 'Checking with AveeCare…');
+  const cancel = el('button', 'link small', 'Cancel');
+  cancel.type = 'button';
+  cancel.dataset.analyticsId = 'qbc-check-cancel';
+  cancel.addEventListener('click', onCancel);
+  row.append(el('span', 'spinner'), text, cancel);
+  area.replaceChildren(row);
+  const started = Date.now();
+  let what = 'Checking with AveeCare';
+  const tick = () => {
+    const s = Math.round((Date.now() - started) / 1000);
+    text.textContent = `${what}…${s >= 2 ? ` ${s} s` : ''}`;
+  };
+  const timer = setInterval(tick, 1000);
+  return {
+    step(words) { what = words; tick(); },
+    done() { clearInterval(timer); },
+  };
+}
+
+/** Each press gets a number; a canceled or superseded check drops its answer. */
+const checkSeq = { pay: 0, inv: 0 };
+
+function cancelButton(onCancel, id) {
+  const b = el('button', 'btn quiet', 'Cancel');
+  b.type = 'button';
+  b.dataset.analyticsId = id;
+  b.title = 'Closes this review. Nothing has been sent.';
+  b.addEventListener('click', onCancel);
+  return b;
 }
 
 // ---------- payroll ----------
@@ -111,16 +158,36 @@ async function reviewPayroll() {
   pay.range = r;
   pay.includeAll = false;
   localStorage.setItem('qbc.payRange', JSON.stringify(r));
-  area.replaceChildren(el('p', 'muted small', 'Checking with AveeCare…'));
+  const seq = ++checkSeq.pay;
+  const stale = () => seq !== checkSeq.pay;
+  const line = checkingLine(area, () => { checkSeq.pay += 1; line.done(); pay.check = null; area.replaceChildren(); $('pay-check').disabled = false; });
   $('pay-check').disabled = true;
   try {
-    pay.check = await aveecare('payroll', 'validateQuickBooksDesktopRun', { periodStart: r.start, periodEnd: r.end });
-    await previewPayroll();
+    line.step(`Checking ${shortDate(r.start)} – ${shortDate(r.end)} against your QuickBooks lists`);
+    const check = await aveecare('payroll', 'validateQuickBooksDesktopRun', { periodStart: r.start, periodEnd: r.end });
+    if (stale()) return;
+    pay.check = check;
+    line.step(check?.total ? `Working out the hours for ${plural(check.total, 'visit', 'visits')}` : 'Working out the hours');
+    const preview = await aveecare('payroll', 'previewQuickBooksDesktopTimesheet', paySelection());
+    if (stale()) return;
+    pay.preview = preview;
+    line.done();
+    renderPayroll();
   } catch (e) {
+    if (stale()) return;
+    line.done();
     area.replaceChildren(callout('bad', errText(e)));
   } finally {
-    $('pay-check').disabled = false;
+    if (!stale()) $('pay-check').disabled = false;
   }
+}
+
+function closePayrollReview() {
+  checkSeq.pay += 1;
+  pay.check = null;
+  pay.preview = null;
+  $('pay-review').replaceChildren();
+  $('pay-check').disabled = false;
 }
 
 async function previewPayroll() {
@@ -196,7 +263,7 @@ function renderPayroll() {
     send.dataset.analyticsId = 'qbc-pay-send';
     send.title = 'Sends the hours without running payroll in AveeCare (use this when payroll already ran).';
     send.addEventListener('click', () => sendPayroll(warnings, send));
-    row.append(run, send);
+    row.append(run, send, cancelButton(closePayrollReview, 'qbc-pay-cancel'));
     nodes.push(row);
   }
   area.replaceChildren(...nodes);
@@ -313,17 +380,32 @@ async function reviewInvoices() {
   inv.range = r;
   inv.created = null;
   localStorage.setItem('qbc.invRange', JSON.stringify(r));
-  area.replaceChildren(el('p', 'muted small', 'Checking with AveeCare…'));
+  const seq = ++checkSeq.inv;
+  const stale = () => seq !== checkSeq.inv;
+  const line = checkingLine(area, () => { checkSeq.inv += 1; line.done(); area.replaceChildren(); $('inv-check').disabled = false; });
+  line.step(`Working out invoices for ${shortDate(r.start)} – ${shortDate(r.end)}`);
   $('inv-check').disabled = true;
   try {
     // dryRun: reviewing never writes anything.
-    inv.preview = await aveecare('billing', 'createInvoicesForRange', { startDate: r.start, endDate: r.end, dryRun: true });
+    const preview = await aveecare('billing', 'createInvoicesForRange', { startDate: r.start, endDate: r.end, dryRun: true });
+    if (stale()) return;
+    inv.preview = preview;
+    line.done();
     renderInvoicePreview();
   } catch (e) {
+    if (stale()) return;
+    line.done();
     area.replaceChildren(callout('bad', errText(e)));
   } finally {
-    $('inv-check').disabled = false;
+    if (!stale()) $('inv-check').disabled = false;
   }
+}
+
+function closeInvoiceReview() {
+  checkSeq.inv += 1;
+  inv.preview = null;
+  $('inv-review').replaceChildren();
+  $('inv-check').disabled = false;
 }
 
 const billable = (c) => !c.error && (c.visitCount || 0) > 0;
@@ -369,7 +451,7 @@ function renderInvoicePreview() {
     const go = el('button', 'btn', 'Create and review first');
     go.dataset.analyticsId = 'qbc-inv-create';
     go.addEventListener('click', () => createInvoices(clients, go));
-    row.append(all, go);
+    row.append(all, go, cancelButton(closeInvoiceReview, 'qbc-inv-cancel'));
     nodes.push(row);
   }
   area.replaceChildren(...nodes);
@@ -659,10 +741,24 @@ function batchSummary(b) {
   return parts.join(' · ');
 }
 
-async function removeRecords(batch, records, invoiceAction, btn) {
+async function removeRecords(batch, records, invoiceAction, btn, confirmArea) {
   if (hist.busy || !records.length) return;
   hist.busy = true;
   btn.disabled = true;
+  // Answer the press at once: the queueing below runs in rounds on AveeCare's
+  // server and a big batch takes a while (Cal, 2026-12-07: ~30 s of nothing).
+  const total = records.length;
+  const verbing = batch.kind === 'invoices' && invoiceAction === 'void' ? 'Voiding' : 'Removing';
+  const progress = el('div', 'callout ok');
+  const progressText = el('p', null, '');
+  const bar = el('progress');
+  bar.max = total;
+  bar.value = 0;
+  progress.append(progressText, bar);
+  const say = (n) => { progressText.textContent = `${verbing} ${plural(total, 'record', 'records')}: ${n.toLocaleString('en-US')} of ${total.toLocaleString('en-US')} queued for the next sync…`; bar.value = n; };
+  say(0);
+  confirmArea?.replaceChildren(progress);
+  for (const r of records) r.openChangeId = r.openChangeId || 'pending';
   const api = writeApi(batch.kind === 'payroll');
   const op = api === 'payroll' ? 'queueQuickBooksDesktopChanges' : 'qbd-queue-changes';
   const request = {
@@ -678,11 +774,13 @@ async function removeRecords(batch, records, invoiceAction, btn) {
     const first = await aveecare(api, op, request);
     queued += (first?.queued || []).length;
     refused.push(...(first?.refused || []));
+    say(queued);
     let rest = first?.remaining || [];
     while (rest.length) {
       const next = await aveecare(api, op, { ...request, records: rest, jobId: first.jobId });
       queued += (next?.queued || []).length;
       refused.push(...(next?.refused || []));
+      say(queued);
       const left = next?.remaining || [];
       if (left.length >= rest.length) {
         refused.push(...left.map(() => ({ message: 'This record could not be queued. Try again.' })));
@@ -799,7 +897,7 @@ function confirmRemoval(batch, records, invoiceAction, area, actions) {
   keep.type = 'button';
   keep.addEventListener('click', () => { area.replaceChildren(); actions.hidden = false; });
   // Exactly the records and the action this confirmation names.
-  go.addEventListener('click', () => removeRecords(batch, records, invoiceAction, go));
+  go.addEventListener('click', () => { keep.disabled = true; removeRecords(batch, records, invoiceAction, go, area); });
   row.append(go, keep);
   box.append(row);
   actions.hidden = true;
@@ -829,6 +927,34 @@ function renderHistoryArea() {
   area.replaceChildren(...nodes);
 }
 
+// ---------- matching dates ----------
+
+/**
+ * "Match payroll" under Invoices (and "Match invoices" under Payroll): one
+ * click copies the other card's range. Shown only when the two differ.
+ */
+function renderMatchLinks() {
+  for (const [mine, other, slot, word] of [['pay', 'inv', 'pay-match', 'invoices'], ['inv', 'pay', 'inv-match', 'payroll']]) {
+    const box = $(slot);
+    if (!box) continue;
+    const s = $(`${other}-start`).value;
+    const e = $(`${other}-end`).value;
+    const same = s === $(`${mine}-start`).value && e === $(`${mine}-end`).value;
+    if (!s || !e || s > e || same) { box.replaceChildren(); continue; }
+    const b = el('button', 'match-link');
+    b.type = 'button';
+    b.dataset.analyticsId = `qbc-${mine}-match-${word}`;
+    b.title = `Use the same dates as ${word === 'payroll' ? 'Payroll' : 'Invoices'} above or below.`;
+    b.append(el('span', 'match-word', `Match ${word}`), el('span', 'match-dates', `${shortDate(s)} – ${shortDate(e)}`));
+    b.addEventListener('click', () => {
+      $(`${mine}-start`).value = s;
+      $(`${mine}-end`).value = e;
+      for (const id of [`${mine}-start`, `${mine}-end`]) $(id).dispatchEvent(new Event('change'));
+    });
+    box.replaceChildren(b);
+  }
+}
+
 // ---------- wiring ----------
 
 function initSendTab() {
@@ -843,10 +969,17 @@ function initSendTab() {
   $('hist-refresh').addEventListener('click', loadHistory);
   // Read on demand: when the Send tab is opened, and after each sync.
   document.querySelector('[data-tab=send]').addEventListener('click', loadHistory);
-  listen('sync-finished', () => { if (!$('tab-send').hidden || hist.data) loadHistory(); });
+  listen('sync-finished', () => {
+    // Stale notes first, so the history below redraws into a clean area.
+    for (const n of clearOnSyncFinished) if (n.node.isConnected) n.area.replaceChildren();
+    clearOnSyncFinished.clear();
+    if (!$('tab-send').hidden || hist.data) loadHistory();
+  });
   // A changed range makes the review on screen stale.
   for (const id of ['pay-start', 'pay-end']) $(id).addEventListener('change', () => { pay.check = null; $('pay-review').replaceChildren(); });
   for (const id of ['inv-start', 'inv-end']) $(id).addEventListener('change', () => { if (!inv.created) $('inv-review').replaceChildren(); });
+  for (const id of ['pay-start', 'pay-end', 'inv-start', 'inv-end']) $(id).addEventListener('change', renderMatchLinks);
+  renderMatchLinks();
 }
 
 document.addEventListener('DOMContentLoaded', initSendTab);

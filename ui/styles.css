@@ -205,7 +205,7 @@ input, select {
 /* Settings */
 .settings { padding: 4px 20px; }
 .setting { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 16px 0; border-bottom: 1px solid var(--line); }
-.setting:last-child { border-bottom: 0; }
+.setting:last-child, .setting:last-of-type { border-bottom: 0; }
 .setting.column { flex-direction: column; align-items: stretch; gap: 6px; }
 .setting-title { font-weight: 500; }
 .saved { padding: 0 0 12px; }
@@ -263,7 +263,7 @@ input, select {
 .batch select { min-height: 28px; font-size: 12.5px; }
 
 /* Live status (ui/live.js) */
-.live-card { margin: 12px 16px 0; padding: 12px 14px; display: flex; flex-direction: column; gap: 10px; }
+.live-card { padding: 14px 20px; display: flex; flex-direction: column; gap: 10px; }
 .live-run { border-left: 3px solid var(--accent); padding-left: 10px; display: flex; flex-direction: column; gap: 6px; }
 .live-run.ok { border-color: #16a34a; }
 .live-run.bad { border-color: #dc2626; }
@@ -272,3 +272,16 @@ input, select {
 .live-run-title { font-weight: 600; }
 .live-problems { margin: 0; padding-left: 18px; }
 .live-card .callout { margin-top: 0; }
+
+/* Checking with AveeCare (ui/send.js checkingLine) */
+.checking { display: flex; align-items: center; gap: 10px; padding: 6px 0; }
+.spinner { width: 14px; height: 14px; border-radius: 50%; border: 2px solid var(--line); border-top-color: var(--accent); animation: spin 0.8s linear infinite; flex: none; }
+@keyframes spin { to { transform: rotate(360deg); } }
+
+/* Match the other card's dates (ui/send.js renderMatchLinks) */
+.match-slot { align-self: flex-end; margin-bottom: 4px; }
+.match-link { font: inherit; display: inline-flex; align-items: center; gap: 6px; border: 1px dashed var(--line); background: none; border-radius: 999px; padding: 5px 12px; cursor: pointer; color: var(--blue); }
+.match-link:hover { border-color: var(--blue); background: rgba(10, 102, 194, 0.06); }
+.match-word { font-weight: 600; font-size: 13px; }
+.match-dates { color: var(--muted); font-size: 12px; }
+.callout progress { width: 100%; height: 6px; margin-top: 6px; }

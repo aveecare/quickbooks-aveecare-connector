@@ -37,8 +37,11 @@ function runNode(run, nowIso) {
   const now = Date.parse(nowIso || '') || Date.now();
   const beat = Date.parse(run.heartbeatAt || run.startedAt || '');
   const finished = Date.parse(run.finishedAt || '');
-  // A finished run stays on screen for ten minutes, then gives way.
-  if (run.state !== 'running' && Number.isFinite(finished) && now - finished > 10 * 60_000) return null;
+  // A run that finished cleanly says so for a minute, then gives way: its
+  // "queued, goes over at the next sync" is stale once the sync has run
+  // (Cal, 2026-12-07). One with problems, canceled or failed stays ten minutes.
+  const clean = run.state === 'done' && !(Array.isArray(run.problems) && run.problems.length);
+  if (run.state !== 'running' && Number.isFinite(finished) && now - finished > (clean ? 60_000 : 10 * 60_000)) return null;
   const stalled = run.state === 'running' && Number.isFinite(beat) && now - beat > RUN_STALL_MS;
   const box = el('div', `live-run ${stalled ? 'bad' : run.state === 'failed' ? 'bad' : run.state === 'running' ? 'busy' : run.state === 'canceled' ? 'idle' : 'ok'}`);
   const head = el('div', 'live-run-head');
@@ -108,7 +111,10 @@ function renderLive() {
   if (d) {
     const run = runNode(d.backgroundRun, d.now);
     if (run) nodes.push(run);
-    if (d.connected) {
+    // While this window's own sync runs, its progress card says all of it;
+    // the agency-wide line would only repeat it with other numbers.
+    const ownSync = typeof state !== 'undefined' && state.running;
+    if (d.connected && !(ownSync && !d.pausedAt)) {
       const row = el('div', 'live-line');
       const parts = [];
       if (d.visitsWaiting) parts.push(`${d.visitsWaiting.toLocaleString('en-US')}${d.visitsWaitingMore ? '+' : ''} visits waiting to send`);

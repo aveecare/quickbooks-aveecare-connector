@@ -143,6 +143,8 @@ function renderQuickBooks() {
   }
   $('sync-btn').disabled = state.running;
   $('sync-btn').textContent = state.running ? 'Syncing…' : 'Sync now';
+  // The status line above follows whether this window is syncing (ui/live.js).
+  if (typeof renderLive === 'function') renderLive();
 }
 
 function runRow(run, onOpen) {
@@ -291,7 +293,8 @@ function resultCard(run, { full } = {}) {
 
   const steps = run.steps || [];
   const problems = steps.filter((s) => s.outcome === 'refused' || s.outcome === 'stopped');
-  const landed = steps.filter((s) => s.outcome === 'landed' && s.kind !== 'read');
+  // 'HostQuery (next round)' was listed as landed before the server named it a read.
+  const landed = steps.filter((s) => s.outcome === 'landed' && s.kind !== 'read' && s.title !== 'HostQuery (next round)');
   // An "already" undo or update (gone, or matching) is not a send QuickBooks
   // deduplicated, so the two are named apart.
   const alreadyDone = steps.filter((s) => s.outcome === 'already' && s.kind === 'change');
@@ -409,6 +412,7 @@ function onSyncEvent(e) {
       break;
     case 'started': {
       state.landed = 0;
+      state.changed = 0;
       state.sendLabel = '';
       const p = e.plan || {};
       const parts = [];
@@ -417,7 +421,9 @@ function onSyncEvent(e) {
       if (p.payments) parts.push(plural(p.payments, 'payment', 'payments'));
       if (p.mileageChecks) parts.push(plural(p.mileageChecks, 'mileage check', 'mileage checks'));
       if (p.changes) parts.push(plural(p.changes, 'change', 'changes'));
-      state.sendLabel = parts.length ? `Sending ${parts.join(', ')}…` : 'Nothing waiting. Refreshing your QuickBooks lists for AveeCare…';
+      // A round session learns its work a round at a time, so an empty first
+      // plan does not mean nothing is waiting.
+      state.sendLabel = parts.length ? `Sending ${parts.join(', ')}…` : 'Syncing with QuickBooks…';
       setProgress(state.sendLabel, 2);
       break;
     }
@@ -427,8 +433,17 @@ function onSyncEvent(e) {
       break;
     case 'step':
       if (e.percent >= 0) state.lastPercent = e.percent;
-      if (e.result && (e.result.outcome === 'landed' || e.result.outcome === 'already')) state.landed = (state.landed || 0) + 1;
-      setProgress(state.landed ? `${state.sendLabel || 'Sending…'} ${state.landed.toLocaleString('en-US')} in QuickBooks so far` : (state.sendLabel || $('progress-label').textContent), state.lastPercent);
+      if (e.result && (e.result.outcome === 'landed' || e.result.outcome === 'already')) {
+        // A removal is not something "in QuickBooks": count the two apart.
+        if (e.result.kind === 'change') state.changed = (state.changed || 0) + 1;
+        else if (e.result.kind !== 'read') state.landed = (state.landed || 0) + 1;
+      }
+      {
+        const so = [];
+        if (state.landed) so.push(`${state.landed.toLocaleString('en-US')} in QuickBooks`);
+        if (state.changed) so.push(`${state.changed.toLocaleString('en-US')} removed or updated`);
+        setProgress(so.length ? `${state.sendLabel || 'Sending…'} ${so.join(', ')} so far` : (state.sendLabel || $('progress-label').textContent), state.lastPercent);
+      }
       if (e.result && e.result.outcome !== 'read') {
         const ul = liveCard();
         ul.prepend(itemNode(e.result));
